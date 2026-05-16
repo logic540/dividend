@@ -544,6 +544,41 @@ def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None
     return html
 
 
+def is_trading_day() -> bool:
+    today = datetime.now()
+    if today.weekday() >= 5:
+        logger.info("今天是周末，A股休市，跳过任务")
+        return False
+    
+    try:
+        year = today.year
+        holidays = {
+            "2026-01-01", "2026-01-02", "2026-01-03",
+            "2026-01-28", "2026-01-29", "2026-01-30", "2026-02-02", "2026-02-03", "2026-02-04",
+            "2026-04-04", "2026-04-05", "2026-04-06",
+            "2026-05-01", "2026-05-04", "2026-05-05",
+            "2026-06-19", "2026-06-20", "2026-06-21",
+            "2026-09-26", "2026-09-27", "2026-09-28",
+            "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07",
+            
+            "2025-01-01",
+            "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-04",
+            "2025-04-04", "2025-04-07",
+            "2025-05-01", "2025-05-02", "2025-05-05",
+            "2025-05-31", "2025-06-02",
+            "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-04", "2025-10-05", "2025-10-06", "2025-10-07",
+            "2025-10-08",
+        }
+        today_str = today.strftime("%Y-%m-%d")
+        if today_str in holidays:
+            logger.info(f"今天[{today_str}]是法定节假日，A股休市，跳过任务")
+            return False
+    except Exception as e:
+        logger.warning(f"节假日判断出错(不影响执行): {e}")
+    
+    return True
+
+
 def send_email(subject: str, html_content: str):
     config = load_config()
     sender = config["sender_email"]
@@ -577,6 +612,10 @@ def send_email(subject: str, html_content: str):
 
 
 def run_task():
+    if not is_trading_day():
+        logger.info("非开盘日，跳过今日任务")
+        return
+    
     logger.info("开始执行每日股息率拉取任务...")
     stocks = load_stocks()
     codes = [s["code"] for s in stocks]
@@ -619,7 +658,14 @@ def run_task():
 
     html = build_email_html(results, bond_yield_10y)
     today = datetime.now().strftime("%Y-%m-%d")
+    
+    config = load_config()
     send_email(f"每日股息率报告 - {today}", html)
+    
+    wechat_webhook = config.get("wechat_webhook")
+    if wechat_webhook:
+        send_wechat_work(wechat_webhook, results, bond_yield_10y)
+    
     logger.info("任务执行完成")
 
 
