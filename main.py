@@ -5,7 +5,9 @@ import time
 import logging
 import re
 import requests
+from io import BytesIO
 from email.mime.text import MIMEText
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.utils import formataddr
 from email.header import Header
@@ -462,8 +464,15 @@ def calc_dividend_yield(stock_obj: dict, price: float) -> Tuple[float, float, Li
     return dividend_yield, total_dividend, dividend_details
 
 
-def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None) -> str:
+def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None, 
+                      rank_chart: Optional[str] = None, table_image: Optional[str] = None) -> str:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    chart_html = ""
+    if rank_chart:
+        chart_html += f'<h3 style="color:#2c3e50;margin-top:30px;">📈 排名概览</h3><img src="data:image/png;base64,{rank_chart}" style="max-width:100%;margin:15px 0;border:1px solid #ddd;"/>'
+    if table_image:
+        chart_html += f'<h3 style="color:#2c3e50;margin-top:30px;">📋 详细数据</h3><img src="data:image/png;base64,{table_image}" style="max-width:100%;margin:15px 0;border:1px solid #ddd;"/>'
 
     bond_html = ""
     if bond_yield_10y is not None:
@@ -520,21 +529,7 @@ def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None
         <h2 style="color: #2c3e50;">📊 每日股息率报告</h2>
         <p>生成时间：{now_str}</p>
         {bond_html}
-        <table style="border-collapse:collapse;width:100%;max-width:900px;">
-            <thead>
-                <tr style="background-color:#2c3e50;color:white;">
-                    <th style="padding:8px;border:1px solid #ddd;">股票名称</th>
-                    <th style="padding:8px;border:1px solid #ddd;">股票代码</th>
-                    <th style="padding:8px;border:1px solid #ddd;">最新价(元)</th>
-                    <th style="padding:8px;border:1px solid #ddd;">每股分红(元)</th>
-                    <th style="padding:8px;border:1px solid #ddd;">股息率</th>
-                    <th style="padding:8px;border:1px solid #ddd;">分红明细</th>
-                </tr>
-            </thead>
-            <tbody>
-                {rows_html}
-            </tbody>
-        </table>
+        {chart_html}
         <p style="color:gray;font-size:12px;margin-top:20px;">
             股息率 = (最近一次年报分红 + 最近一次中报分红) / 当前股价 × 100%
         </p>
@@ -542,6 +537,136 @@ def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None
     </html>
     """
     return html
+
+
+def create_dividend_chart(results: List[Dict], bond_yield_10y: Optional[float] = None) -> Optional[str]:
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import numpy as np
+        import base64
+
+        plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "Arial Unicode MS"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        sorted_results = sorted(results, key=lambda x: x["dividend_yield"], reverse=True)
+        names = [r["name"] for r in sorted_results]
+        yields = [r["dividend_yield"] for r in sorted_results]
+        prices = [r["price"] for r in sorted_results]
+        divs = [r["total_dividend"] for r in sorted_results]
+
+        n = len(names)
+        bar_height = 0.4
+        fig_height = max(8, n * 0.35 + 3)
+        fig, ax = plt.subplots(figsize=(12, fig_height), dpi=120)
+
+        y_pos = np.arange(n)
+        bars = ax.barh(y_pos, yields, bar_height, color="#3498db", alpha=0.8)
+        
+        triple_yield = bond_yield_10y * 3 if bond_yield_10y else None
+        if triple_yield:
+            ax.axvline(x=triple_yield, color="red", linestyle="--", alpha=0.7, 
+                       label=f"3倍国债收益率 ({triple_yield:.2f}%)")
+            ax.legend(loc="upper right")
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(names, fontsize=9)
+        ax.invert_yaxis()
+        ax.set_xlabel("股息率 (%)", fontsize=11)
+        ax.set_title("📊 股息率排名 (由高到低)", fontsize=14, pad=20, fontweight="bold")
+        ax.grid(axis="x", linestyle="--", alpha=0.3)
+
+        for i, (bar, yld, prc, div) in enumerate(zip(bars, yields, prices, divs)):
+            width = bar.get_width()
+            label_text = f" {yld:.2f}% | 分红:{div:.3f} | 股价:{prc:.1f}"
+            ax.text(width + 0.05, bar.get_y() + bar.get_height()/2, 
+                    label_text, va="center", fontsize=8)
+
+        plt.xlim(0, max(yields) * 1.3 if max(yields) > 0 else 10)
+        plt.tight_layout()
+
+        buf = BytesIO()
+        plt.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+        buf.seek(0)
+        plt.close()
+        
+        img_base64 = base64.b64encode(buf.read()).decode()
+        return img_base64
+    except Exception as e:
+        logger.warning(f"生成排名图片失败: {e}")
+        return None
+
+
+def create_detail_table_image(results: List[Dict], bond_yield_10y: Optional[float] = None) -> Optional[str]:
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import base64
+
+        plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "Arial Unicode MS"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        sorted_results = sorted(results, key=lambda x: x["dividend_yield"], reverse=True)
+        col_labels = ["股票名称", "代码", "最新价", "每股分红", "股息率"]
+        cell_text = []
+        cell_colors = []
+        
+        triple_yield = bond_yield_10y * 3 if bond_yield_10y else None
+        
+        for r in sorted_results:
+            price_str = f"{r['price']:.2f}" if r["price"] > 0 else "-"
+            div_str = f"{r['total_dividend']:.4f}" if r["price"] > 0 else "-"
+            yield_str = f"{r['dividend_yield']:.2f}%" if r["price"] > 0 else "-"
+            
+            row_colors = ["white", "white", "white", "white", "white"]
+            if triple_yield and r["price"] > 0 and r["dividend_yield"] >= triple_yield:
+                row_colors = ["#ffe0e0"] * 5
+            
+            cell_text.append([r["name"], r["code"], price_str, div_str, yield_str])
+            cell_colors.append(row_colors)
+
+        n_rows = len(cell_text)
+        fig_height = max(6, n_rows * 0.37 + 2)
+        fig, ax = plt.subplots(figsize=(10, fig_height), dpi=120)
+        ax.set_axis_off()
+
+        table = ax.table(
+            cellText=cell_text,
+            colLabels=col_labels,
+            cellColours=cell_colors,
+            colColours=["#2c3e50"] * 5,
+            loc="center",
+            cellLoc="center",
+            bbox=[0, 0, 1, 1]
+        )
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        table.scale(1, 1.5)
+
+        for (i, j), cell in table.get_celld().items():
+            if i == 0:
+                cell.set_text_props(color="white", weight="bold")
+
+        ax.set_title("📋 详细数据表格", fontsize=14, pad=20, fontweight="bold")
+        
+        triple_note = ""
+        if triple_yield:
+            triple_note = f"   * 股息率 ≥ {triple_yield:.2f}% (3倍国债) 背景标红"
+        plt.figtext(0.5, 0.01, f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M')}{triple_note}", 
+                    ha="center", fontsize=8, color="gray")
+
+        buf = BytesIO()
+        plt.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+        buf.seek(0)
+        plt.close()
+        
+        img_base64 = base64.b64encode(buf.read()).decode()
+        return img_base64
+    except Exception as e:
+        logger.warning(f"生成表格图片失败: {e}")
+        return None
 
 
 def is_trading_day() -> bool:
@@ -612,10 +737,6 @@ def send_email(subject: str, html_content: str):
 
 
 def run_task():
-    if not is_trading_day():
-        logger.info("非开盘日，跳过今日任务")
-        return
-    
     logger.info("开始执行每日股息率拉取任务...")
     stocks = load_stocks()
     codes = [s["code"] for s in stocks]
@@ -656,7 +777,12 @@ def run_task():
         })
         logger.info(f"  价格: {price:.2f}, 每股分红: {total_dividend:.4f}, 股息率: {dividend_yield:.2f}%")
 
-    html = build_email_html(results, bond_yield_10y)
+    logger.info("第三步: 生成排名图片...")
+    chart_base64 = create_dividend_chart(results, bond_yield_10y)
+    if chart_base64:
+        logger.info("图片生成成功，将内嵌到邮件正文")
+
+    html = build_email_html(results, bond_yield_10y, chart_base64)
     today = datetime.now().strftime("%Y-%m-%d")
     
     config = load_config()
@@ -669,9 +795,16 @@ def run_task():
     logger.info("任务执行完成")
 
 
+def scheduled_run():
+    if is_trading_day():
+        run_task()
+    else:
+        logger.info("今日非开盘日，跳过定时任务")
+
+
 def main():
     logger.info("程序启动，设置每天17:00执行任务")
-    schedule.every().day.at("17:00").do(run_task)
+    schedule.every().day.at("17:00").do(scheduled_run)
 
     logger.info("首次运行，立即执行一次...")
     run_task()
