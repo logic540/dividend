@@ -321,59 +321,143 @@ def _is_interim(report_date_str: str) -> bool:
     return report_date_str.endswith("-06-30")
 
 
-def calc_dividend_yield(code: str, price: float) -> Tuple[float, float, List[Dict]]:
+def _is_any_report(date_str: str) -> bool:
+    return True
+
+
+def calc_dividend_yield(stock_obj: dict, price: float) -> Tuple[float, float, List[Dict]]:
+    code = stock_obj["code"]
+    manual_config = stock_obj.get("manual_dividend")
+    
     raw_data = get_dividend_data(code)
-    if not raw_data:
-        return 0.0, 0.0, []
-
-    annual_div = None
-    interim_div = None
+    one_year_ago = datetime.now() - timedelta(days=450)
+    first_div = None
+    second_div = None
     dividend_details = []
+    first_div_type = None
 
-    for item in raw_data:
-        pretax_bonus = item.get("PRETAX_BONUS_RMB", None)
-        if pretax_bonus is None or float(pretax_bonus) <= 0:
-            continue
+    if raw_data:
+        for item in raw_data:
+            pretax_bonus = item.get("PRETAX_BONUS_RMB", None)
+            if pretax_bonus is None or float(pretax_bonus) <= 0:
+                continue
 
-        report_date = str(item.get("REPORT_DATE", ""))[:10]
-        cash_per_share = float(pretax_bonus) / 10.0
+            report_date = str(item.get("REPORT_DATE", ""))[:10]
+            cash_per_share = float(pretax_bonus) / 10.0
+            ex_date_str = item.get("EX_DIVIDEND_DATE", "")
+            board_date_str = item.get("BOARD_PLAN_DATE", "")
+            progress = item.get("ASSIGN_PROGRESS", "")
+            desc = item.get("IMPL_PLAN_PROFILE", "")
 
-        ex_date_str = item.get("EX_DIVIDEND_DATE", "")
-        ex_date = ""
-        if ex_date_str:
-            try:
-                ex_date = str(pd.to_datetime(ex_date_str).date())
-            except Exception:
-                ex_date = str(ex_date_str)[:10]
+            date_to_check = None
+            if ex_date_str:
+                try:
+                    date_to_check = pd.to_datetime(ex_date_str)
+                except Exception:
+                    pass
+            if date_to_check is None and board_date_str:
+                try:
+                    date_to_check = pd.to_datetime(board_date_str)
+                except Exception:
+                    pass
 
-        progress = item.get("ASSIGN_PROGRESS", "")
-        desc = item.get("IMPL_PLAN_PROFILE", "")
+            if date_to_check and date_to_check < one_year_ago:
+                continue
 
-        if _is_annual(report_date) and annual_div is None:
-            annual_div = cash_per_share
-            dividend_details.append({
-                "report_period": report_date,
-                "ex_date": ex_date,
-                "cash_per_share": cash_per_share,
-                "desc": desc,
-                "progress": progress,
-                "type": "年报",
-            })
-        elif _is_interim(report_date) and interim_div is None:
-            interim_div = cash_per_share
-            dividend_details.append({
-                "report_period": report_date,
-                "ex_date": ex_date,
-                "cash_per_share": cash_per_share,
-                "desc": desc,
-                "progress": progress,
-                "type": "中报",
-            })
+            ex_date = str(ex_date_str)[:10] if ex_date_str else ""
 
-        if annual_div is not None and interim_div is not None:
-            break
+            if _is_annual(report_date):
+                if first_div is None:
+                    first_div = cash_per_share
+                    first_div_type = "annual"
+                    dividend_details.append({
+                        "report_period": report_date,
+                        "ex_date": ex_date,
+                        "cash_per_share": cash_per_share,
+                        "desc": desc,
+                        "progress": progress,
+                        "type": "年报",
+                    })
+                elif first_div_type != "annual":
+                    if second_div is None:
+                        second_div = cash_per_share
+                        dividend_details.append({
+                            "report_period": report_date,
+                            "ex_date": ex_date,
+                            "cash_per_share": cash_per_share,
+                            "desc": desc,
+                            "progress": progress,
+                            "type": "年报",
+                        })
+            else:
+                if first_div is None:
+                    first_div = cash_per_share
+                    first_div_type = "other"
+                    div_type = "中报" if _is_interim(report_date) else "其他分红"
+                    dividend_details.append({
+                        "report_period": report_date,
+                        "ex_date": ex_date,
+                        "cash_per_share": cash_per_share,
+                        "desc": desc,
+                        "progress": progress,
+                        "type": div_type,
+                    })
+                elif second_div is None:
+                    second_div = cash_per_share
+                    div_type = "中报" if _is_interim(report_date) else "其他分红"
+                    dividend_details.append({
+                        "report_period": report_date,
+                        "ex_date": ex_date,
+                        "cash_per_share": cash_per_share,
+                        "desc": desc,
+                        "progress": progress,
+                        "type": div_type,
+                    })
 
-    total_dividend = (annual_div or 0.0) + (interim_div or 0.0)
+            if first_div is not None and second_div is not None:
+                break
+    
+    if manual_config:
+        manual_cash = manual_config.get("cash_per_share", 0.0)
+        manual_type = manual_config.get("type", "")
+        logger.info(f"  {code} 有手动配置分红: {manual_cash} ({manual_type})")
+        
+        if manual_cash > 0:
+            replaced = False
+            for i, d in enumerate(dividend_details):
+                if "年报" in manual_type and d["type"] == "年报":
+                    dividend_details[i] = {
+                        "report_period": manual_config.get("report_period", d["report_period"]),
+                        "ex_date": manual_config.get("ex_date", d["ex_date"]),
+                        "cash_per_share": manual_cash,
+                        "desc": manual_config.get("desc", d["desc"]),
+                        "progress": "手动配置",
+                        "type": manual_type,
+                    }
+                    if first_div_type == "annual":
+                        first_div = manual_cash
+                    else:
+                        second_div = manual_cash
+                    replaced = True
+                    logger.info(f"  {code} 已手动替换年报分红")
+                    break
+            
+            if not replaced:
+                dividend_details.append({
+                    "report_period": manual_config.get("report_period", ""),
+                    "ex_date": "",
+                    "cash_per_share": manual_cash,
+                    "desc": manual_config.get("desc", ""),
+                    "progress": "手动配置",
+                    "type": manual_type,
+                })
+                if first_div is None:
+                    first_div = manual_cash
+                else:
+                    second_div = (second_div or 0.0) + manual_cash
+                logger.info(f"  {code} 已追加手动配置分红")
+
+    total_dividend = (first_div or 0.0) + (second_div or 0.0)
     dividend_yield = (total_dividend / price * 100) if price > 0 else 0.0
     return dividend_yield, total_dividend, dividend_details
 
@@ -462,20 +546,32 @@ def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None
 
 def send_email(subject: str, html_content: str):
     config = load_config()
+    sender = config["sender_email"]
+    receiver = config["receiver_email"]
+    
+    if isinstance(receiver, list):
+        receivers = receiver
+    else:
+        receivers = [receiver]
+    
+    dup_msg = ""
+    if sender.lower() in [r.lower() for r in receivers]:
+        dup_msg = " [提示: 发件人也在收件人列表中]"
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = Header(subject, "utf-8")
-    msg["From"] = formataddr((str(Header("股息率报告", "utf-8")), config["sender_email"]))
-    msg["To"] = formataddr((str(Header("股息率报告", "utf-8")), config["receiver_email"]))
+    msg["From"] = formataddr((str(Header("股息率报告", "utf-8")), sender))
+    msg["To"] = formataddr((str(Header("未公开收件人", "utf-8")), sender))
 
     msg.attach(MIMEText(html_content, "html", "utf-8"))
 
     try:
+        logger.info(f"准备发送邮件，密送名单: {receivers}{dup_msg}")
         server = smtplib.SMTP_SSL(config["smtp_server"], config["smtp_port"])
-        server.login(config["sender_email"], config["sender_password"])
-        server.sendmail(config["sender_email"], [config["receiver_email"]], msg.as_string())
+        server.login(sender, config["sender_password"])
+        server.sendmail(sender, receivers, msg.as_string())
         server.quit()
-        logger.info("邮件发送成功")
+        logger.info(f"邮件发送成功")
     except Exception as e:
         logger.error(f"邮件发送失败: {e}")
 
@@ -484,7 +580,6 @@ def run_task():
     logger.info("开始执行每日股息率拉取任务...")
     stocks = load_stocks()
     codes = [s["code"] for s in stocks]
-    name_map = {s["code"]: s["name"] for s in stocks}
 
     logger.info("第一步: 获取10年期国债收益率...")
     bond_yield_10y = get_bond_yield_10y()
@@ -493,8 +588,9 @@ def run_task():
     prices = get_stock_prices(codes)
 
     results = []
-    for code in codes:
-        name = name_map[code]
+    for stock in stocks:
+        code = stock["code"]
+        name = stock["name"]
         price = prices.get(code)
         logger.info(f"正在处理: {name}({code}) 价格={price}")
 
@@ -509,7 +605,7 @@ def run_task():
             })
             continue
 
-        dividend_yield, total_dividend, dividend_details = calc_dividend_yield(code, price)
+        dividend_yield, total_dividend, dividend_details = calc_dividend_yield(stock, price)
 
         results.append({
             "name": name,
