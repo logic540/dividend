@@ -1,0 +1,9 @@
+{
+    "smtp_server": "smtp.163.com",
+    "smtp_port": 465,
+    "sender_email": "",
+    "sender_password": "",
+    "receiver_email": [
+
+    ]
+}
