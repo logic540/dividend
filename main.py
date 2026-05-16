@@ -1,0 +1,543 @@
+import json
+import smtplib
+import schedule
+import time
+import logging
+import re
+import requests
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.utils import formataddr
+from email.header import Header
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional, Tuple, List, Dict
+
+import pandas as pd
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).parent
+STOCKS_FILE = BASE_DIR / "stocks.json"
+CONFIG_FILE = BASE_DIR / "config.json"
+
+MAX_RETRIES = 3
+RETRY_DELAY = 5
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/114.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+})
+
+eastmoney_session = requests.Session()
+eastmoney_session.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/114.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://www.eastmoney.com/",
+})
+
+
+def load_stocks() -> list:
+    with open(STOCKS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_config() -> dict:
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _get_tencent_code(code: str) -> str:
+    if code.startswith(("6", "9")):
+        return f"sh{code}"
+    return f"sz{code}"
+
+
+def _get_market(code: str) -> int:
+    return 1 if code.startswith(("6", "9")) else 0
+
+
+def get_stock_prices(codes: List[str]) -> Dict[str, Optional[float]]:
+    prices = {}
+
+    tencent_codes = [_get_tencent_code(c) for c in codes]
+    url = f"https://qt.gtimg.cn/q={','.join(tencent_codes)}"
+
+    try:
+        resp = session.get(url, timeout=15)
+        resp.encoding = "gbk"
+        text = resp.text
+        for line in text.strip().split(";"):
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            parts = line.split("=", 1)
+            if len(parts) < 2 or not parts[1].strip('"'):
+                continue
+            fields = parts[1].strip('"').split("~")
+            if len(fields) > 3 and fields[3]:
+                code = fields[2]
+                try:
+                    price = float(fields[3])
+                    prices[code] = price
+                    logger.info(f"  {code} 腾讯行情价格: {price:.2f}")
+                except (ValueError, IndexError):
+                    pass
+    except Exception as e:
+        logger.warning(f"腾讯行情获取失败: {e}")
+
+    missing = [c for c in codes if c not in prices]
+    if missing:
+        logger.info(f"以下股票需从东方财富获取: {missing}")
+        prices.update(get_stock_prices_em(missing))
+
+    missing = [c for c in codes if c not in prices]
+    if missing:
+        logger.info(f"以下股票需逐只获取: {missing}")
+        for code in missing:
+            p = get_stock_price_hist(code)
+            if p is not None:
+                prices[code] = p
+            time.sleep(0.5)
+
+    return prices
+
+
+def get_stock_prices_em(codes: List[str]) -> Dict[str, Optional[float]]:
+    prices = {}
+    secids = [f"{_get_market(c)}.{c}" for c in codes]
+
+    url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+    params = {
+        "fltt": "2",
+        "fields": "f2,f3,f4,f12,f14",
+        "secids": ",".join(secids),
+    }
+
+    try:
+        resp = eastmoney_session.get(url, params=params, timeout=15)
+        data = resp.json()
+        if data.get("data") and data["data"].get("diff"):
+            for item in data["data"]["diff"]:
+                code = str(item.get("f12", ""))
+                price = item.get("f2", "-")
+                if code and price != "-":
+                    prices[code] = float(price)
+                    logger.info(f"  {code} 东方财富实时价格: {float(price):.2f}")
+    except Exception as e:
+        logger.warning(f"东方财富批量行情失败: {e}")
+
+    return prices
+
+
+def get_stock_price_hist(code: str) -> Optional[float]:
+    url = "https://push2.eastmoney.com/api/qt/stock/trends2/get"
+    params = {
+        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "ut": "7eea3edcaed734bea9cbfc24409ed989",
+        "secid": f"{_get_market(code)}.{code}",
+        "ndays": "1",
+    }
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            resp = eastmoney_session.get(url, params=params, timeout=15)
+            data = resp.json()
+            trends = data.get("data", {}).get("trends", [])
+            if trends:
+                last_line = trends[-1].split(",")
+                price = float(last_line[2])
+                logger.info(f"  {code} 分时最新价: {price:.2f}")
+                return price
+
+            url2 = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+            params2 = {
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "ut": "7eea3edcaed734bea9cbfc24409ed989",
+                "klt": "101",
+                "fqt": "1",
+                "secid": f"{_get_market(code)}.{code}",
+                "beg": (datetime.now() - timedelta(days=10)).strftime("%Y%m%d"),
+                "end": datetime.now().strftime("%Y%m%d"),
+            }
+            resp2 = eastmoney_session.get(url2, params=params2, timeout=15)
+            data2 = resp2.json()
+            klines = data2.get("data", {}).get("klines", [])
+            if klines:
+                last_line = klines[-1].split(",")
+                price = float(last_line[2])
+                logger.info(f"  {code} 历史收盘价: {price:.2f}")
+                return price
+
+            logger.warning(f"未找到股票 {code} 的行情")
+            return None
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                logger.warning(f"获取 {code} 行情第{attempt}次失败，{RETRY_DELAY}秒后重试: {e}")
+                time.sleep(RETRY_DELAY)
+            else:
+                logger.error(f"获取 {code} 行情失败: {e}")
+                return None
+
+
+def get_dividend_data(code: str) -> List[Dict]:
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    params = {
+        "sortColumns": "REPORT_DATE",
+        "sortTypes": "-1",
+        "pageSize": "500",
+        "pageNumber": "1",
+        "reportName": "RPT_SHAREBONUS_DET",
+        "columns": "ALL",
+        "quoteColumns": "",
+        "source": "WEB",
+        "client": "WEB",
+        "filter": f'(SECURITY_CODE="{code}")',
+    }
+
+    all_data = []
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            resp = eastmoney_session.get(url, params=params, timeout=15)
+            data = resp.json()
+            result = data.get("result", {})
+            if not result or not result.get("data"):
+                logger.warning(f"未找到股票 {code} 的分红数据")
+                return []
+
+            total_pages = int(result.get("pages", 1))
+            all_data.extend(result["data"])
+
+            for page in range(2, total_pages + 1):
+                params["pageNumber"] = str(page)
+                resp = eastmoney_session.get(url, params=params, timeout=15)
+                data = resp.json()
+                page_data = data.get("result", {}).get("data", [])
+                all_data.extend(page_data)
+
+            return all_data
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                logger.warning(f"获取 {code} 分红数据第{attempt}次失败，{RETRY_DELAY}秒后重试: {e}")
+                time.sleep(RETRY_DELAY)
+            else:
+                logger.error(f"获取 {code} 分红数据失败: {e}")
+                return []
+
+
+def get_bond_yield_10y() -> Optional[float]:
+    url = "https://datacenter.eastmoney.com/api/data/get"
+    params = {
+        "type": "RPTA_WEB_TREASURYYIELD",
+        "sty": "ALL",
+        "st": "SOLAR_DATE",
+        "sr": "-1",
+        "token": "894050c76af8597a853f5b408b759f5d",
+        "p": "1",
+        "ps": "5",
+        "pageNo": "1",
+        "pageNum": "1",
+    }
+    try:
+        resp = eastmoney_session.get(url, params=params, timeout=15)
+        data = resp.json()
+        items = data.get("result", {}).get("data", [])
+        if items:
+            yield_10y = items[0].get("EMM00166466", None)
+            if yield_10y is not None:
+                yield_10y = float(yield_10y)
+                logger.info(f"  10年期国债收益率(eastmoney): {yield_10y:.4f}%")
+                return yield_10y
+    except Exception as e:
+        logger.warning(f"东方财富国债收益率获取失败: {e}")
+
+    url2 = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    params2 = {
+        "reportName": "RPTA_WEB_TREASURYYIELD",
+        "columns": "ALL",
+        "source": "WEB",
+        "client": "WEB",
+        "pageSize": "5",
+        "pageNumber": "1",
+        "sortColumns": "SOLAR_DATE",
+        "sortTypes": "-1",
+    }
+    try:
+        resp2 = eastmoney_session.get(url2, params=params2, timeout=15)
+        data2 = resp2.json()
+        items2 = data2.get("result", {}).get("data", [])
+        if items2:
+            yield_10y = items2[0].get("EMM00166466", None)
+            if yield_10y is not None:
+                yield_10y = float(yield_10y)
+                logger.info(f"  10年期国债收益率(datacenter-web): {yield_10y:.4f}%")
+                return yield_10y
+    except Exception as e:
+        logger.warning(f"datacenter-web国债收益率获取失败: {e}")
+
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        start = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        url3 = "https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/historyQuery"
+        params3 = {
+            "startDate": start,
+            "endDate": today,
+            "gjqx": "0",
+            "qxId": "ycqx",
+            "locale": "cn_ZH",
+        }
+        resp3 = session.get(url3, params=params3, timeout=15)
+        text = resp3.text.replace("&nbsp", "")
+        from io import StringIO
+        dfs = pd.read_html(StringIO(text), header=0)
+        if len(dfs) > 1 and "10年" in dfs[1].columns:
+            df = dfs[1]
+            df["10年"] = pd.to_numeric(df["10年"], errors="coerce")
+            val = df["10年"].dropna().iloc[-1]
+            logger.info(f"  10年期国债收益率(chinabond): {val:.4f}%")
+            return float(val)
+    except Exception as e:
+        logger.warning(f"中国债券信息网国债收益率获取失败: {e}")
+
+    return None
+
+
+def _is_annual(report_date_str: str) -> bool:
+    return report_date_str.endswith("-12-31")
+
+
+def _is_interim(report_date_str: str) -> bool:
+    return report_date_str.endswith("-06-30")
+
+
+def calc_dividend_yield(code: str, price: float) -> Tuple[float, float, List[Dict]]:
+    raw_data = get_dividend_data(code)
+    if not raw_data:
+        return 0.0, 0.0, []
+
+    annual_div = None
+    interim_div = None
+    dividend_details = []
+
+    for item in raw_data:
+        pretax_bonus = item.get("PRETAX_BONUS_RMB", None)
+        if pretax_bonus is None or float(pretax_bonus) <= 0:
+            continue
+
+        report_date = str(item.get("REPORT_DATE", ""))[:10]
+        cash_per_share = float(pretax_bonus) / 10.0
+
+        ex_date_str = item.get("EX_DIVIDEND_DATE", "")
+        ex_date = ""
+        if ex_date_str:
+            try:
+                ex_date = str(pd.to_datetime(ex_date_str).date())
+            except Exception:
+                ex_date = str(ex_date_str)[:10]
+
+        progress = item.get("ASSIGN_PROGRESS", "")
+        desc = item.get("IMPL_PLAN_PROFILE", "")
+
+        if _is_annual(report_date) and annual_div is None:
+            annual_div = cash_per_share
+            dividend_details.append({
+                "report_period": report_date,
+                "ex_date": ex_date,
+                "cash_per_share": cash_per_share,
+                "desc": desc,
+                "progress": progress,
+                "type": "年报",
+            })
+        elif _is_interim(report_date) and interim_div is None:
+            interim_div = cash_per_share
+            dividend_details.append({
+                "report_period": report_date,
+                "ex_date": ex_date,
+                "cash_per_share": cash_per_share,
+                "desc": desc,
+                "progress": progress,
+                "type": "中报",
+            })
+
+        if annual_div is not None and interim_div is not None:
+            break
+
+    total_dividend = (annual_div or 0.0) + (interim_div or 0.0)
+    dividend_yield = (total_dividend / price * 100) if price > 0 else 0.0
+    return dividend_yield, total_dividend, dividend_details
+
+
+def build_email_html(results: List[Dict], bond_yield_10y: Optional[float] = None) -> str:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    bond_html = ""
+    if bond_yield_10y is not None:
+        triple = bond_yield_10y * 3
+        bond_html = f"""
+        <div style="margin:20px 0;padding:15px;background-color:#f0f7ff;border-radius:8px;border-left:4px solid #2c3e50;">
+            <h3 style="margin:0 0 10px 0;color:#2c3e50;">🏦 国债收益率参考</h3>
+            <p style="margin:5px 0;font-size:16px;">
+                10年期国债收益率：<strong style="color:#2c3e50;">{bond_yield_10y:.4f}%</strong>
+            </p>
+            <p style="margin:5px 0;font-size:16px;">
+                3倍国债收益率：<strong style="color:red;">{triple:.4f}%</strong>
+                <span style="color:gray;font-size:12px;">（股息率高于此值即为低估）</span>
+            </p>
+        </div>
+        """
+
+    rows_html = ""
+    for r in results:
+        detail_lines = ""
+        if r["dividend_details"]:
+            for d in r["dividend_details"]:
+                detail_lines += (
+                    f"<li>[{d['type']}] {d['report_period']}  "
+                    f"除权日 {d['ex_date']}  {d['desc']}  "
+                    f"每股 {d['cash_per_share']:.4f} 元  [{d['progress']}]</li>"
+                )
+            detail_lines = f"<ul>{detail_lines}</ul>"
+        else:
+            detail_lines = "<span style='color:gray;'>无分红记录</span>"
+
+        price_str = f"{r['price']:.2f}" if r["price"] > 0 else "获取失败"
+        total_div_str = f"{r['total_dividend']:.4f}" if r["price"] > 0 else "-"
+        yield_str = f"{r['dividend_yield']:.2f}%" if r["price"] > 0 else "-"
+
+        yield_style = "font-weight:bold;color:red;"
+        if bond_yield_10y and r["price"] > 0 and r["dividend_yield"] >= bond_yield_10y * 3:
+            yield_style = "font-weight:bold;color:red;background-color:#ffe0e0;padding:2px 6px;border-radius:3px;"
+
+        rows_html += f"""
+        <tr>
+            <td style="padding:8px;border:1px solid #ddd;text-align:center;">{r['name']}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:center;">{r['code']}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:center;">{price_str}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:center;">{total_div_str}</td>
+            <td style="padding:8px;border:1px solid #ddd;text-align:center;{yield_style}">{yield_str}</td>
+            <td style="padding:8px;border:1px solid #ddd;">{detail_lines}</td>
+        </tr>
+        """
+
+    html = f"""
+    <html>
+    <body style="font-family: 'Microsoft YaHei', Arial, sans-serif; color: #333;">
+        <h2 style="color: #2c3e50;">📊 每日股息率报告</h2>
+        <p>生成时间：{now_str}</p>
+        {bond_html}
+        <table style="border-collapse:collapse;width:100%;max-width:900px;">
+            <thead>
+                <tr style="background-color:#2c3e50;color:white;">
+                    <th style="padding:8px;border:1px solid #ddd;">股票名称</th>
+                    <th style="padding:8px;border:1px solid #ddd;">股票代码</th>
+                    <th style="padding:8px;border:1px solid #ddd;">最新价(元)</th>
+                    <th style="padding:8px;border:1px solid #ddd;">每股分红(元)</th>
+                    <th style="padding:8px;border:1px solid #ddd;">股息率</th>
+                    <th style="padding:8px;border:1px solid #ddd;">分红明细</th>
+                </tr>
+            </thead>
+            <tbody>
+                {rows_html}
+            </tbody>
+        </table>
+        <p style="color:gray;font-size:12px;margin-top:20px;">
+            股息率 = (最近一次年报分红 + 最近一次中报分红) / 当前股价 × 100%
+        </p>
+    </body>
+    </html>
+    """
+    return html
+
+
+def send_email(subject: str, html_content: str):
+    config = load_config()
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = Header(subject, "utf-8")
+    msg["From"] = formataddr((str(Header("股息率报告", "utf-8")), config["sender_email"]))
+    msg["To"] = formataddr((str(Header("股息率报告", "utf-8")), config["receiver_email"]))
+
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
+
+    try:
+        server = smtplib.SMTP_SSL(config["smtp_server"], config["smtp_port"])
+        server.login(config["sender_email"], config["sender_password"])
+        server.sendmail(config["sender_email"], [config["receiver_email"]], msg.as_string())
+        server.quit()
+        logger.info("邮件发送成功")
+    except Exception as e:
+        logger.error(f"邮件发送失败: {e}")
+
+
+def run_task():
+    logger.info("开始执行每日股息率拉取任务...")
+    stocks = load_stocks()
+    codes = [s["code"] for s in stocks]
+    name_map = {s["code"]: s["name"] for s in stocks}
+
+    logger.info("第一步: 获取10年期国债收益率...")
+    bond_yield_10y = get_bond_yield_10y()
+
+    logger.info("第二步: 获取股价...")
+    prices = get_stock_prices(codes)
+
+    results = []
+    for code in codes:
+        name = name_map[code]
+        price = prices.get(code)
+        logger.info(f"正在处理: {name}({code}) 价格={price}")
+
+        if price is None:
+            results.append({
+                "name": name,
+                "code": code,
+                "price": 0.0,
+                "total_dividend": 0.0,
+                "dividend_yield": 0.0,
+                "dividend_details": [],
+            })
+            continue
+
+        dividend_yield, total_dividend, dividend_details = calc_dividend_yield(code, price)
+
+        results.append({
+            "name": name,
+            "code": code,
+            "price": price,
+            "total_dividend": total_dividend,
+            "dividend_yield": dividend_yield,
+            "dividend_details": dividend_details,
+        })
+        logger.info(f"  价格: {price:.2f}, 每股分红: {total_dividend:.4f}, 股息率: {dividend_yield:.2f}%")
+
+    html = build_email_html(results, bond_yield_10y)
+    today = datetime.now().strftime("%Y-%m-%d")
+    send_email(f"每日股息率报告 - {today}", html)
+    logger.info("任务执行完成")
+
+
+def main():
+    logger.info("程序启动，设置每天17:00执行任务")
+    schedule.every().day.at("17:00").do(run_task)
+
+    logger.info("首次运行，立即执行一次...")
+    run_task()
+
+    while True:
+        schedule.run_pending()
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
